@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Scanner Kartu — OCR & MRZ Parser</title>
+<style>
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial; background:#0b1220; color:#e6eef8; margin:0; padding:18px;}
+  h1{font-size:20px;margin:0 0 8px;}
+  .row{display:flex;gap:12px;flex-wrap:wrap;}
+  #video{width:320px;height:240px;background:#000;border-radius:8px;object-fit:cover;}
+  #canvas{display:none;}
+  .card{background:#0f1724;padding:12px;border-radius:8px;box-shadow:0 6px 18px rgba(0,0,0,0.6);min-width:320px;}
+  button{background:#2563eb;color:white;border:0;padding:8px 12px;border-radius:6px;cursor:pointer;}
+  button.secondary{background:#334155;}
+  .output{white-space:pre-wrap;background:#071025;padding:10px;border-radius:6px;color:#cfe9ff;max-height:360px;overflow:auto;}
+  label{display:block;margin:6px 0 3px;color:#93c5fd;font-size:13px;}
+  .controls{margin-top:10px;}
+  .small{font-size:13px;color:#98a8c7;}
+  .status{margin-top:8px;color:#9fd3a2;}
+  .field{margin:6px 0;padding:8px;background:#061029;border-radius:6px;}
+  .actions{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;}
+  .danger{background:#dc2626;}
+  .switch{display:inline-flex;align-items:center;gap:8px;}
+  input[type=file]{display:none;}
+</style>
+</head>
+<body>
+
+<h1>Scanner Kartu — OCR & MRZ Parser (Client-side)</h1>
+<p class="small">Gunakan kamera untuk memotret KTP/paspor/SIM. Hasil OCR & parsing tampil di bawah. Pastikan izin dan privasi.</p>
+
+<div class="row">
+  <div class="card">
+    <video id="video" autoplay playsinline></video>
+    <canvas id="canvas"></canvas>
+
+    <div class="controls">
+      <div style="display:flex;gap:8px;margin-top:8px;">
+        <button id="btnStart">Mulai Kamera</button>
+        <button id="btnCapture" class="secondary">Tangkap Foto</button>
+        <button id="btnUpload" class="secondary">Upload Gambar</button>
+        <input id="fileInput" type="file" accept="image/*">
+      </div>
+
+      <div style="display:flex;gap:8px;margin-top:8px;">
+        <button id="btnOCR">Jalankan OCR</button>
+        <button id="btnParseMRZ" class="secondary">Cek MRZ</button>
+        <button id="btnRedact" class="secondary">Toggle Redact</button>
+      </div>
+
+      <div class="actions">
+        <button id="btnDownload">Download JSON</button>
+        <button id="btnClear" class="secondary">Clear</button>
+      </div>
+
+      <div class="status" id="status">Status: Idle</div>
+    </div>
+  </div>
+
+  <div class="card" style="flex:1;min-width:340px;">
+    <label>Preview OCR / Hasil Terstruktur</label>
+    <div id="structured" class="output">Belum ada hasil.</div>
+
+    <label style="margin-top:8px">Teks Mentah (OCR)</label>
+    <div id="rawtext" class="output">—</div>
+
+    <label style="margin-top:8px">Log</label>
+    <div id="log" class="output">Mulai aplikasi.</div>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@2.1.5/dist/tesseract.min.js"></script>
+
+<script>
+/*
+  Scanner Kartu — client-side using Tesseract.js
+  Features:
+   - Camera capture
+   - OCR (Tesseract)
+   - MRZ detection & parsing (passport TD3)
+   - Basic pattern extraction for Indonesian KTP (NIK 16-digit), date patterns, names
+   - Redact toggle, download JSON
+*/
+
+// Elements
+const video = document.getElementById('video');
+const canvas = document.getElementById('canvas');
+const btnStart = document.getElementById('btnStart');
+const btnCapture = document.getElementById('btnCapture');
+const btnOCR = document.getElementById('btnOCR');
+const btnParseMRZ = document.getElementById('btnParseMRZ');
+const btnRedact = document.getElementById('btnRedact');
+const btnDownload = document.getElementById('btnDownload');
+const btnClear = document.getElementById('btnClear');
+const fileInput = document.getElementById('fileInput');
+const statusEl = document.getElementById('status');
+const rawEl = document.getElementById('rawtext');
+const structEl = document.getElementById('structured');
+const logEl = document.getElementById('log');
+
+let stream = null;
+let lastImageDataUrl = null;
+let lastOcrText = "";
+let lastStructured = {};
+let redactEnabled = true;
+
+// util log
+function log(msg){
+  logEl.textContent = (new Date()).toLocaleTimeString() + " — " + msg + "\n" + logEl.textContent;
+}
+
+// Start camera
+async function startCamera(){
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+    video.srcObject = stream;
+    statusEl.textContent = 'Status: Kamera aktif';
+    log('Kamera dimulai.');
+  } catch(e) {
+    statusEl.textContent = 'Gagal akses kamera: ' + e.message;
+    log('Gagal start camera: ' + e);
+  }
+}
+
+// Capture current frame to canvas & return dataURL
+function captureFrame(){
+  const w = video.videoWidth || 1280;
+  const h = video.videoHeight || 720;
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(video, 0, 0, w, h);
+  const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+  lastImageDataUrl = dataUrl;
+  statusEl.textContent = 'Status: Foto diambil';
+  log('Frame captured.');
+  return dataUrl;
+}
+
+// Load image file (upload)
+function loadImageFile(file){
+  const reader = new FileReader();
+  reader.onload = e => {
+    const img = new Image();
+    img.onload = () => {
+      const w = img.naturalWidth;
+      const h = img.naturalHeight;
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, w, h);
+      lastImageDataUrl = canvas.toDataURL('image/jpeg', 0.95);
+      statusEl.textContent = 'Status: Gambar diupload';
+      log('Image loaded from file.');
+    };
+    img.src = e.target.result;
+  };
+  reader.readAsDataURL(file);
+}
+
+// OCR using Tesseract.js
+async function runOCR(imageDataUrl){
+  if(!imageDataUrl){
+    statusEl.textContent = 'Tidak ada gambar untuk OCR';
+    return;
+  }
+  statusEl.textContent = 'Status: Menjalankan OCR (sedang memproses)...';
+  log('Memulai OCR (Tesseract). Ini bisa beberapa detik).');
+
+  // Using Tesseract.js worker
+  const worker = Tesseract.createWorker({
+    logger: m => {
+      // optional progress
+      // statusEl.textContent = `OCR: ${m.status} ${(m.progress*100).toFixed(1)}%`;
+    }
+  });
+
+  try {
+    await worker.load();
+    await worker.loadLanguage('ind+eng'); // try both indonesian and english
+    await worker.initialize('ind+eng');
+    const { data } = await worker.recognize(imageDataUrl);
+    lastOcrText = data.text;
+    rawEl.textContent = lastOcrText || '(Tidak ada teks terdeteksi)';
+    statusEl.textContent = 'Status: OCR selesai';
+    log('OCR selesai. Panjang teks: ' + (lastOcrText||'').length);
+    await worker.terminate();
+    // auto-parse after OCR
+    parseTextAndStructure(lastOcrText);
+  } catch(err){
+    statusEl.textContent = 'OCR error: ' + err.message;
+    log('OCR error: ' + err);
+    try { await worker.terminate(); } catch(e){}
+  }
+}
+
+// MRZ detection + parsing for passport (TD3: two lines of 44 chars)
+function findMRZBlocks(text){
+  // normalize
+  const lines = text.split(/\r?\n/).map(l => l.trim()).filter(l=>l.length>0);
+  // MRZ lines are often long uppercase with < and digits, length 44 for TD3
+  for(let i=0;i<lines.length-1;i++){
+    const a = lines[i].replace(/\s+/g,'');
+    const b = lines[i+1].replace(/\s+/g,'');
+    if (a.length >= 30 && b.length >= 30) {
+      // quick heuristic: contains many < and digits/letters
+      const mr = (a+b);
+      if (/^[A-Z0-9<]{30,}$/.test(a) && /^[A-Z0-9<]{30,}$/.test(b)) {
+        return [a,b];
+      }
+    }
+  }
+  return null;
+}
+
+function parseMRZ_TD3(line1, line2){
+  // expecting 44 chars each; but be tolerant if trimmed
+  // Pad to 44 with < if shorter
+  const l1 = (line1 + "                                            ").slice(0,44);
+  const l2 = (line2 + "                                            ").slice(0,44);
+
+  const passportType = l1.slice(0,1);
+  const issuingCountry = l1.slice(2,5).replace(/</g,'').trim();
+  const namesRaw = l1.slice(5).replace(/</g,' ').trim();
+  const [surname, ...given] = namesRaw.split('  ').map(s=>s.trim()).filter(Boolean);
+  const name = surname ? (surname + (given.length? ' ' + given.join(' ') : '')) : namesRaw;
+
+  const passportNumber = l2.slice(0,9).replace(/</g,'').trim();
+  const nationality = l2.slice(10,13).replace(/</g,'').trim();
+  const birth = l2.slice(13,19);
+  const sex = l2.slice(20,21);
+  const expiry = l2.slice(21,27);
+  const personalNumber = l2.slice(28,42).replace(/</g,'').trim();
+
+  return {
+    passportType, issuingCountry, name: name || null,
+    passportNumber: passportNumber || null,
+    nationality: nationality || null,
+    birthDateRaw: birth || null,
+    sex: sex || null,
+    expiryDateRaw: expiry || null,
+    personalNumber: personalNumber || null
+  };
+}
+
+// Basic pattern extraction for Indonesian KTP-like cards
+function parseKTPText(text){
+  const out = {};
+  // NIK: 16 digits
+  const nikMatch = text.replace(/\s+/g,'').match(/(\d{16})/);
+  if(nikMatch) out.nik = nikMatch[1];
+
+  // Tanggal lahir common formats dd-mm-yyyy or dd/mm/yyyy or yyyy-mm-dd
+  const dobMatch = text.match(/(\d{2}[\/\-\.\s]\d{2}[\/\-\.\s]\d{4})|(\d{4}[\/\-\.\s]\d{2}[\/\-\.\s]\d{2})/);
+  if(dobMatch) out.dob = dobMatch[0];
+
+  // Jenis kelamin (Laki-Laki / Perempuan)
+  if(/Laki[-\s]?Laki|LAKI|Laki/i.test(text)) out.gender = "Laki-Laki";
+  if(/Perempuan|PEREMPUAN|Perem/i.test(text)) out.gender = "Perempuan";
+
+  // Nama: heuristic — uppercase words after label "Nama" or lines with many uppercase letters
+  const namaLabel = text.match(/(Nama(?:\s*Lengkap)?)[\s:\-]*([A-Z\s\.]+)/i);
+  if(namaLabel && namaLabel[2]) out.name = namaLabel[2].trim();
+  else {
+    // fallback: find a line with multiple uppercase words
+    const lines = text.split(/\r?\n/);
+    for(const ln of lines){
+      if (/[A-Z]{2,}/.test(ln) && ln.trim().length > 4 && ln === ln.toUpperCase()) {
+        out.name = ln.trim();
+        break;
+      }
+    }
+  }
+
+  // Alamat: heuristic find 'Alamat' label
+  const addrMatch = text.match(/Alamat[\s:\-]*([\s\S]{10,200})/i);
+  if(addrMatch) out.address = addrMatch[1].split(/\r?\n/)[0].trim();
+
+  return out;
+}
+
+// Compose structured parse: MRZ first, else KTP heuristics
+function parseTextAndStructure(text){
+  lastStructured = {};
+  if(!text || !text.trim()){
+    structEl.textContent = 'Tidak ada teks.';
+    return;
+  }
+
+  // MRZ detect
+  const mrz = findMRZBlocks(text);
+  if(mrz){
+    const mr = parseMRZ_TD3(mrz[0], mrz[1]);
+    lastStructured.type = 'passport_mrz';
+    lastStructured.rawMrz = mrz.join('\n');
+    lastStructured.parsed = mr;
+    structEl.textContent = JSON.stringify(lastStructured, null, 2);
+    log('MRZ terdeteksi dan diparse.');
+    return;
+  }
+
+  // Try KTP-ish parse
+  const ktp = parseKTPText(text);
+  lastStructured.type = 'id_card';
+  lastStructured.parsed = ktp;
+  structEl.textContent = JSON.stringify(lastStructured, null, 2);
+  log('Hasil parse heuristik (KTP/SIM/ID).');
+}
+
+// redact helper
+function redactSensitive(obj){
+  // shallow redact NIK, passportNumber, personalNumber
+  const copy = JSON.parse(JSON.stringify(obj));
+  function red(s){
+    if(!s) return s;
+    const visible = 4;
+    const len = s.length;
+    if(len <= visible) return '*'.repeat(len);
+    return s.slice(0,visible) + '*'.repeat(Math.max(0,len-visible));
+  }
+  if(copy.parsed){
+    if(copy.parsed.nik) copy.parsed.nik = red(copy.parsed.nik);
+    if(copy.parsed.passportNumber) copy.parsed.passportNumber = red(copy.parsed.passportNumber);
+    if(copy.parsed.personalNumber) copy.parsed.personalNumber = red(copy.parsed.personalNumber);
+  }
+  return copy;
+}
+
+// Handlers
+btnStart.onclick = () => startCamera();
+btnCapture.onclick = () => {
+  if(!stream){ statusEl.textContent = 'Kamera belum aktif — tekan Mulai Kamera'; return; }
+  captureFrame();
+};
+
+fileInput.addEventListener('change', (ev)=>{
+  const f = ev.target.files[0];
+  if(f) loadImageFile(f);
+});
+btnUpload.onclick = ()=> fileInput.click();
+
+btnOCR.onclick = async () => {
+  if(!lastImageDataUrl){
+    // try capture if camera available
+    if(stream) lastImageDataUrl = captureFrame();
+    else { statusEl.textContent = 'Tidak ada gambar. Ambil foto atau upload.'; return; }
+  }
+  await runOCR(lastImageDataUrl);
+};
+
+btnParseMRZ.onclick = () => {
+  if(!lastOcrText){
+    statusEl.textContent = 'Jalankan OCR terlebih dahulu.';
+    return;
+  }
+  const mrz = findMRZBlocks(lastOcrText);
+  if(mrz){
+    const parsed = parseMRZ_TD3(mrz[0], mrz[1]);
+    lastStructured = { type:'passport_mrz', rawMrz: mrz.join('\n'), parsed };
+    structEl.textContent = JSON.stringify(lastStructured, null, 2);
+    statusEl.textContent = 'MRZ berhasil di-parse.';
+    log('MRZ manual parse.');
+  } else {
+    statusEl.textContent = 'MRZ tidak ditemukan di teks OCR.';
+    log('MRZ tidak ditemukan.');
+  }
+};
+
+btnRedact.onclick = () => {
+  redactEnabled = !redactEnabled;
+  if(redactEnabled) {
+    structEl.textContent = JSON.stringify(redactSensitive(lastStructured), null, 2);
+    btnRedact.textContent = 'Toggle Redact (ON)';
+  } else {
+    structEl.textContent = JSON.stringify(lastStructured, null, 2);
+    btnRedact.textContent = 'Toggle Redact (OFF)';
+  }
+};
+
+btnDownload.onclick = () => {
+  const data = redactEnabled ? redactSensitive(lastStructured) : lastStructured;
+  const blob = new Blob([JSON.stringify(data, null, 2)], {type:'application/json'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'scan_result.json';
+  a.click();
+  URL.revokeObjectURL(url);
+  log('Hasil didownload.');
+};
+
+btnClear.onclick = () => {
+  lastImageDataUrl = null;
+  lastOcrText = "";
+  lastStructured = {};
+  rawEl.textContent = '—';
+  structEl.textContent = 'Belum ada hasil.';
+  statusEl.textContent = 'Status: Idle';
+  log('Data dibersihkan.');
+};
+
+// When loaded, try to auto-start camera (but browsers may require user gesture)
+window.addEventListener('load', ()=> {
+  statusEl.textContent = 'Siap. Tekan "Mulai Kamera" untuk akses kamera.';
+  btnRedact.textContent = 'Toggle Redact (ON)';
+});
+</script>
+</body>
+</html>
